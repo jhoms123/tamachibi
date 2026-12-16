@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <FS.h>
 #include "GameDisplay.h"
 #include "MusicQueue.h"
 #include <AudioOutput.h>
@@ -66,10 +67,21 @@ private:
   String folder_;
   uint8_t folderTracks_[MAX_TRACKS];
   uint16_t folderCount_ = 0;
-  void scanFolder(const String &path, uint8_t depth);
+  // Keep one open directory per level. Child entries are closed before
+  // descending so the SD driver's open-file limit is respected.
+  static constexpr uint8_t MAX_SCAN_DEPTH = 8;
+  File scanDirs_[MAX_SCAN_DEPTH + 1];
+  String scanPaths_[MAX_SCAN_DEPTH + 1];
+  int8_t scanDepth_ = -1;
+  bool scanning_ = false;
+  uint32_t scanEntries_ = 0;
+  bool beginMusicScan();
+  void serviceMusicScan();
+  void finishMusicScan();
+  void closeMusicScan();
   bool advance(int8_t direction, bool wrap = true);
   bool initializeCard();
-  bool scanMusicDirectory();
+  void drawLoadingScreen(const char *message) const;
   void startPlayback();
   void stopPlayback(const char *status);
   bool isPlaying() const;
@@ -77,7 +89,6 @@ private:
   void updatePlaybackClock(uint32_t now);
   uint32_t currentElapsedSeconds() const;
   void drawPlayerScreen() const;
-  void waitForButtonsReleased() const;
   void moveSelection(int8_t direction);
   static bool isMp3Path(const String &path);
   String trackName(uint8_t index) const;

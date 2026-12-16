@@ -3,6 +3,7 @@
 #include <SPI.h>
 #include <SD.h>
 #include "Esp32Platform.h"
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -21,7 +22,17 @@ constexpr uint32_t SD_SPI_HZ = 8000000UL;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 35UL;
 constexpr uint32_t SCREEN_REFRESH_MS = 180UL;
 constexpr uint32_t RIGHT_HOLD_EXIT_MS = 900UL;
+constexpr uint32_t SCAN_SLICE_MS = 8UL;
+constexpr uint8_t SCAN_ENTRIES_PER_SLICE = 8;
 constexpr const char *MUSIC_DIRECTORY = "/music";
+
+bool sameParentFolder(const String &a, const String &b) {
+  const int slash = a.lastIndexOf('/');
+  if (slash < 0 || slash != b.lastIndexOf('/')) return false;
+  for (int i = 0; i < slash; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
 
 struct Mp3FrameInfo {
   uint32_t bitrateKbps;
@@ -195,64 +206,108 @@ bool Esp32MusicPlayer::isMp3Path(const String &path) {
   return lower.endsWith(".mp3");
 }
 
-bool Esp32MusicPlayer::scanMusicDirectory() {
+bool Esp32MusicPlayer::beginMusicScan() {
+  closeMusicScan();
   for (auto &track : tracks_) track = String();
   trackCount_ = 0;
   libraryLimited_ = false;
   queue_.reset();
   folderCount_ = 0;
   folder_ = String();
-  File directory = SD.open(MUSIC_DIRECTORY);
-  if (!directory || !directory.isDirectory()) {
-    if (directory) directory.close();
+  scanEntries_ = 0;
+  scanDirs_[0] = SD.open(MUSIC_DIRECTORY);
+  if (!scanDirs_[0] || !scanDirs_[0].isDirectory()) {
+    scanDirs_[0].close();
     status_ = "CREATE /music FOLDER";
     return false;
   }
+  scanPaths_[0] = MUSIC_DIRECTORY;
+  scanDepth_ = 0;
+  scanning_ = true;
+  status_ = "SCANNING SD";
+  return true;
+}
 
-  directory.close();
-  scanFolder(MUSIC_DIRECTORY, 0);
+void Esp32MusicPlayer::closeMusicScan() {
+  scanning_ = false;
+  scanDepth_ = -1;
+  for (uint8_t i = 0; i <= MAX_SCAN_DEPTH; ++i) {
+    scanDirs_[i].close();
+    scanPaths_[i] = String();
+  }
+}
 
-  // Keep playback order predictable: 01_..., 02_..., and so on.
-  for (uint8_t i = 0; i < trackCount_; ++i) {
-    for (uint8_t j = i + 1; j < trackCount_; ++j) {
-      if (tracks_[i].compareTo(tracks_[j]) > 0) {
-        String temp = tracks_[i];
-        tracks_[i] = tracks_[j];
-        tracks_[j] = temp;
+void Esp32MusicPlayer::serviceMusicScan() {
+  const uint32_t started = millis();
+  // Return to the player frequently so buttons and displays keep working.
+  for (uint8_t work = 0; scanning_ && work < SCAN_ENTRIES_PER_SLICE; ++work) {
+    if (work && millis() - started >= SCAN_SLICE_MS) break;
+    File entry = scanDirs_[scanDepth_].openNextFile();
+    if (!entry) {
+      scanDirs_[scanDepth_].close();
+      scanPaths_[scanDepth_] = String();
+      if (scanDepth_ == 0) {
+        finishMusicScan();
+        break;
+      }
+      --scanDepth_;
+      continue;
+    }
+
+    ++scanEntries_;
+    const String name = entry.name();
+    const bool directory = entry.isDirectory();
+    entry.close();
+    if (!name.length() || name.startsWith(".") || name.indexOf("/.") >= 0)
+      continue;
+    String full = name;
+    if (!name.startsWith("/")) {
+      full = scanPaths_[scanDepth_] + "/";
+      full += name;
+    }
+    if (directory) {
+      if (scanDepth_ >= MAX_SCAN_DEPTH) {
+        libraryLimited_ = true;
+        continue;
+      }
+      const uint8_t next = static_cast<uint8_t>(scanDepth_ + 1);
+      scanDirs_[next] = SD.open(full);
+      if (scanDirs_[next] && scanDirs_[next].isDirectory()) {
+        scanPaths_[next] = full;
+        scanDepth_ = next;
+      } else {
+        scanDirs_[next].close();
+      }
+    } else if (isMp3Path(full)) {
+      tracks_[trackCount_++] = full;
+      if (trackCount_ >= MAX_TRACKS) {
+        libraryLimited_ = true;
+        finishMusicScan();
       }
     }
   }
+}
+
+void Esp32MusicPlayer::finishMusicScan() {
+  closeMusicScan();
+  // Sort once after indexing. Comparing folder prefixes avoids allocating
+  // temporary Strings for every pair of tracks.
+  std::sort(tracks_, tracks_ + trackCount_,
+            [](const String &a, const String &b) { return a.compareTo(b) < 0; });
   for (uint16_t i = 0; i < trackCount_; ++i) {
-    const String parent = tracks_[i].substring(0, tracks_[i].lastIndexOf('/'));
+    if (i && (i & 15U) == 0) delay(1);
     bool seen = false;
     for (uint16_t j = 0; j < folderCount_; ++j) {
-      const String &path = tracks_[folderTracks_[j]];
-      if (path.substring(0, path.lastIndexOf('/')) == parent) { seen = true; break; }
+      if (sameParentFolder(tracks_[i], tracks_[folderTracks_[j]])) {
+        seen = true;
+        break;
+      }
     }
     if (!seen) folderTracks_[folderCount_++] = static_cast<uint8_t>(i);
   }
   rebuildQueue();
   if (trackCount_ == 0) status_ = "NO MP3 IN /music";
   else status_ = "STOPPED";
-  return trackCount_ > 0;
-}
-
-void Esp32MusicPlayer::scanFolder(const String &path, uint8_t depth) {
-  if (depth > 8 || trackCount_ >= MAX_TRACKS) { libraryLimited_ = true; return; }
-  File dir = SD.open(path);
-  if (!dir || !dir.isDirectory()) return;
-  File entry = dir.openNextFile();
-  while (entry && trackCount_ < MAX_TRACKS) {
-    String name = entry.name();
-    if (name.startsWith(".") || name.indexOf("/.") >= 0) { entry.close(); entry = dir.openNextFile(); continue; }
-    String full = name.startsWith("/") ? name : path + "/" + name;
-    if (entry.isDirectory()) scanFolder(full, depth + 1);
-    else if (isMp3Path(full)) tracks_[trackCount_++] = full;
-    entry.close();
-    entry = dir.openNextFile();
-  }
-  if (entry) { libraryLimited_ = true; entry.close(); }
-  dir.close();
 }
 
 void Esp32MusicPlayer::rebuildQueue() {
@@ -404,6 +459,14 @@ uint32_t Esp32MusicPlayer::currentElapsedSeconds() const {
   return static_cast<uint32_t>(elapsedMs / 1000ULL);
 }
 
+void Esp32MusicPlayer::drawLoadingScreen(const char *message) const {
+  NativeUI::Scope frame(display_);
+  display_.clearDisplay();
+  NativeUI::header(display_, "MUSIC");
+  NativeUI::text(display_, message, 8, 36, 112);
+  display_.display();
+}
+
 void Esp32MusicPlayer::drawBrowser() const {
   const uint16_t count = folders_ ? folderCount() : trackCount_;
   NativeUI::header(display_, folders_ ? "FOLDERS" : "SONGS", "S:OPEN");
@@ -426,7 +489,17 @@ void Esp32MusicPlayer::drawPlayerScreen() const {
   else if (bluetoothEnabled_ && status_ == "STOPPED")
     playbackStatus = "BT OUTPUT";
   NativeUI::Scope frame(display_); display_.clearDisplay();
-  if (browser_) drawBrowser();
+  if (scanning_) {
+    NativeUI::header(display_, "MUSIC", "SCAN");
+    NativeUI::text(display_, "Reading /music", 8, 32, 112);
+    char progress[40];
+    snprintf(progress, sizeof(progress), "%lu items checked",
+             static_cast<unsigned long>(scanEntries_));
+    NativeUI::text(display_, progress, 8, 49, 112);
+    NativeUI::text(display_, "Hold S/R to exit", 8, 85, 112);
+    NativeUI::footer(display_, "", "EXIT", "EXIT");
+  }
+  else if (browser_) drawBrowser();
   else if (bluetoothMenu_) {
     NativeUI::header(display_, "BLUETOOTH", "S:SELECT");
     String connection = "STATUS: ";
@@ -489,6 +562,10 @@ void Esp32MusicPlayer::drawPlayerScreen() const {
   }
   display_.display();
   if (info_) {
+    if (scanning_) {
+      info_("Scanning SD card", "Hold S/R to exit");
+      return;
+    }
     String title = trackCount_ ? trackName(selectedTrack_) : "No MP3 files";
     String detail = playbackStatus;
     if (browser_) {
@@ -504,13 +581,6 @@ void Esp32MusicPlayer::drawPlayerScreen() const {
   }
 }
 
-void Esp32MusicPlayer::waitForButtonsReleased() const {
-  while (digitalRead(buttonLeft_) == LOW || digitalRead(buttonSelect_) == LOW ||
-         digitalRead(buttonRight_) == LOW) {
-    delay(10);
-  }
-}
-
 void Esp32MusicPlayer::moveSelection(int8_t direction) {
   const bool resume = isPlaying() && !paused_;
   stopPlayback("STOPPED");
@@ -521,18 +591,38 @@ void Esp32MusicPlayer::moveSelection(int8_t direction) {
 void Esp32MusicPlayer::run() {
   options_ = false; browser_ = false; bluetoothMenu_ = false; paused_ = false;
   trackCount_ = 0; folderCount_ = 0; libraryLimited_ = false; queue_.reset();
-  if (!initializeCard()) status_ = "SD CARD NOT READY";
-  else scanMusicDirectory();
-  if (selectedTrack_ >= trackCount_) selectedTrack_ = 0;
-  waitForButtonsReleased();
-  bool prev[3] = {false, false, false};
-  bool raw[3] = {false, false, false};
-  uint32_t rawSince[3] = {0, 0, 0};
-  uint32_t down[3] = {0, 0, 0}; bool held[3] = {false, false, false};
-  uint32_t redraw = 0;
+  closeMusicScan();
+  Serial.println("[music] mounting SD");
+  drawLoadingScreen("MOUNTING SD...");
+  if (!initializeCard()) {
+    status_ = "SD CARD NOT READY";
+    selectedTrack_ = 0;
+    Serial.println("[music] SD mount failed");
+  } else {
+    Serial.println("[music] SD mounted, starting scan");
+    beginMusicScan();
+  }
+  // A button held while entering must be released before it can trigger
+  // an action. Never block the player waiting for a GPIO to go high.
+  const uint8_t pins[3] = {buttonLeft_, buttonSelect_, buttonRight_};
+  const uint32_t enteredAt = millis();
+  bool prev[3], raw[3], held[3];
+  uint32_t rawSince[3], down[3];
+  for (uint8_t i = 0; i < 3; ++i) {
+    prev[i] = raw[i] = held[i] = digitalRead(pins[i]) == LOW;
+    rawSince[i] = down[i] = enteredAt;
+  }
+  int8_t exitButton = -1;
   drawPlayerScreen();
+  uint32_t redraw = millis();
   while (true) {
     uint32_t now = millis();
+    const bool wasScanning = scanning_;
+    if (scanning_) {
+      serviceMusicScan();
+      now = millis();
+      if (!scanning_) Serial.println("[music] scan finished");
+    }
     if (isPlaying() && !paused_ && !decoder_->loop()) {
       stopPlayback("FINISHED");
       if (repeat_ == 2) startPlayback();
@@ -541,23 +631,24 @@ void Esp32MusicPlayer::run() {
     updateGain();
     bluetoothOutput_.service();
     updatePlaybackClock(now);
-    const uint8_t pins[3] = {buttonLeft_, buttonSelect_, buttonRight_};
     for (uint8_t i = 0; i < 3; ++i) {
       const bool sample = digitalRead(pins[i]) == LOW;
       if (sample != raw[i]) { raw[i] = sample; rawSince[i] = now; }
       const bool pressed = now - rawSince[i] >= 20UL ? raw[i] : prev[i];
       if (pressed && !prev[i]) { down[i] = now; held[i] = false; }
-      if (i != 0 && pressed && !held[i] && now - down[i] >= RIGHT_HOLD_EXIT_MS) {
+      if (exitButton < 0 && i != 0 && pressed && !held[i] &&
+          now - down[i] >= RIGHT_HOLD_EXIT_MS) {
         held[i] = true;
-        if (i == 2) {
+        if (i == 2 || (i == 1 && scanning_)) {
+          closeMusicScan();
           stopPlayback("STOPPED");
           bluetoothOutput_.disconnect();
           bluetoothEnabled_ = false;
           bluetoothMenu_ = false;
-          waitForButtonsReleased();
-          return;
+          exitButton = i;
+          status_ = i == 2 ? "RELEASE RIGHT" : "RELEASE SELECT";
         }
-        if (i == 1) {
+        else if (i == 1 && !scanning_) {
           if (bluetoothMenu_) {
             bluetoothMenu_ = false;
             options_ = true;
@@ -569,8 +660,19 @@ void Esp32MusicPlayer::run() {
           }
         }
       }
+      // Keep servicing the display while the exit switch is held.
+      // SELECT can finish a RIGHT exit if the right switch is stuck low.
+      if (exitButton >= 0) {
+        if ((i == exitButton && !pressed && !raw[i]) ||
+            (exitButton == 2 && i == 1 && !pressed && prev[i] && !held[i]))
+          return;
+        prev[i] = pressed;
+        continue;
+      }
       if (!pressed && prev[i] && !held[i] && now - down[i] >= BUTTON_DEBOUNCE_MS) {
-        if (browser_) {
+        if (scanning_) {
+          // Scanning can be cancelled with a SELECT or RIGHT hold.
+        } else if (browser_) {
           uint16_t count = folders_ ? folderCount() : trackCount_;
           if (i != 1) browseIndex_ = (browseIndex_ + count + 1 + (i == 0 ? -1 : 1)) % (count + 1);
           else if (browseIndex_ == count) browser_ = false;
@@ -605,6 +707,7 @@ void Esp32MusicPlayer::run() {
           else if (option_ == 4) repeat_ = (repeat_ + 1) % 3;
           else if (option_ == 5) stopPlayback("STOPPED");
           else if (option_ == 6) {
+            closeMusicScan();
             stopPlayback("STOPPED");
             bluetoothOutput_.disconnect();
             bluetoothEnabled_ = false;
@@ -626,7 +729,10 @@ void Esp32MusicPlayer::run() {
       }
       prev[i] = pressed;
     }
-    if (now - redraw >= SCREEN_REFRESH_MS) { drawPlayerScreen(); redraw = now; }
+    if ((wasScanning && !scanning_) || now - redraw >= SCREEN_REFRESH_MS) {
+      drawPlayerScreen();
+      redraw = millis();
+    }
     delay(1);
   }
 }
