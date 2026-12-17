@@ -115,7 +115,10 @@ struct AudioOutputI2S:AudioOutput{
 };
 struct BluetoothAudioOutput:AudioOutput{
  const char *connectionStatus()const{return "DISCONNECTED";}
- void copyDeviceName(char *out,size_t n)const{if(n)out[0]=0;}
+ uint8_t deviceCount()const{return 0;}
+ bool copyDeviceName(uint8_t,char *out,size_t n)const{if(n)out[0]=0;return false;}
+ bool selectDevice(uint8_t){return false;}
+ bool copyActiveDeviceName(char *out,size_t n)const{if(n)out[0]=0;return false;}
  bool begin(){return true;}bool SetRate(int){return true;}bool SetChannels(int){return true;}
  bool SetGain(float)override{return true;}bool ConsumeSample(int16_t[2]){return true;}
   bool stop()override{return true;}bool startPairing(){return true;}void disconnect(){}void service(){}bool isConnected()const{return true;}
@@ -220,4 +223,3 @@ with tempfile.TemporaryDirectory() as td:
     exe=Path(td)/'checks'
     subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-I'+str(SRC),str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-

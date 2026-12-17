@@ -64,6 +64,7 @@ private:
   bool paused_ = false, shuffle_ = false, options_ = false;
   bool bluetoothEnabled_ = false;
   uint8_t repeat_ = 0, option_ = 0, bluetoothOption_ = 0;
+  uint8_t bluetoothMenuCount_ = 0;
   String folder_;
   uint8_t folderTracks_[MAX_TRACKS];
   uint16_t folderCount_ = 0;

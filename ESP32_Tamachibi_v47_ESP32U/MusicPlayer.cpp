@@ -502,19 +502,35 @@ void Esp32MusicPlayer::drawPlayerScreen() const {
   else if (browser_) drawBrowser();
   else if (bluetoothMenu_) {
     NativeUI::header(display_, "BLUETOOTH", "S:SELECT");
-    String connection = "STATUS: ";
+    String connection = "BT: ";
     connection += bluetoothOutput_.connectionStatus();
-    NativeUI::text(display_, connection.c_str(), 4, 29, 120);
-    char deviceName[33];
-    bluetoothOutput_.copyDeviceName(deviceName, sizeof(deviceName));
-    NativeUI::text(display_, deviceName[0] ? deviceName
-                                           : "Put headphones in pairing mode",
-                   4, 44, 120);
-    const char *labels[] = {"PAIR / SEARCH", "DISCONNECT", "BACK TO OPTIONS"};
-    for (uint8_t row = 0; row < 3; ++row) {
-      NativeUI::text(display_, row == bluetoothOption_ ? ">" : " ",
-                     4, 62 + row * 16, 8);
-      NativeUI::text(display_, labels[row], 14, 62 + row * 16, 110);
+    NativeUI::text(display_, connection.c_str(), 4, 27, 120);
+    const uint8_t count = bluetoothMenuCount_;
+    const uint8_t total = count + 3;
+    const uint8_t first = (bluetoothOption_ / 4) * 4;
+    if (!count) {
+      char activeName[33] = {};
+      if (bluetoothOutput_.copyActiveDeviceName(activeName, sizeof(activeName)))
+        NativeUI::text(display_, activeName, 4, 40, 120);
+      else
+        NativeUI::text(display_, "Enable pairing mode", 4, 40, 120);
+    }
+    for (uint8_t row = 0; row < 4 && first + row < total; ++row) {
+      const uint8_t index = first + row;
+      char name[33] = {};
+      const char *label = nullptr;
+      if (index < count) {
+        bluetoothOutput_.copyDeviceName(index, name, sizeof(name));
+        label = name;
+      } else {
+        static const char *const actions[] = {
+          "SCAN AGAIN", "DISCONNECT", "BACK TO OPTIONS"
+        };
+        label = actions[index - count];
+      }
+      const int y = (count ? 44 : 56) + row * 16;
+      NativeUI::text(display_, index == bluetoothOption_ ? ">" : " ", 4, y, 8);
+      NativeUI::text(display_, label, 14, y, 110);
     }
     NativeUI::footer(display_, "PREV", "SELECT", "NEXT");
   }
@@ -574,7 +590,10 @@ void Esp32MusicPlayer::drawPlayerScreen() const {
       if (folders_ && browseIndex_ == 0) title = "All folders";
       detail = folders_ ? "Choose a collection" : "Select song to play";
     } else if (bluetoothMenu_) {
-      title = "Bluetooth headphones";
+      char name[33] = {};
+      if (bluetoothOption_ < bluetoothMenuCount_)
+        bluetoothOutput_.copyDeviceName(bluetoothOption_, name, sizeof(name));
+      title = name[0] ? name : "Bluetooth headphones";
       detail = bluetoothOutput_.connectionStatus();
     } else if (libraryLimited_) detail += " (library limit)";
     info_(title, detail);
@@ -617,6 +636,19 @@ void Esp32MusicPlayer::run() {
   uint32_t redraw = millis();
   while (true) {
     uint32_t now = millis();
+    if (bluetoothMenu_) {
+      const uint8_t count = bluetoothOutput_.deviceCount();
+      if (count != bluetoothMenuCount_) {
+        // Keep the action selection stable as new devices arrive.
+        if (count < bluetoothMenuCount_) {
+          bluetoothOption_ = 0;
+        } else if (bluetoothOption_ >= bluetoothMenuCount_ &&
+                   (bluetoothMenuCount_ || bluetoothOption_)) {
+          bluetoothOption_ += count - bluetoothMenuCount_;
+        }
+        bluetoothMenuCount_ = count;
+      }
+    }
     const bool wasScanning = scanning_;
     if (scanning_) {
       serviceMusicScan();
@@ -683,14 +715,22 @@ void Esp32MusicPlayer::run() {
             browser_ = false; options_ = false;
           }
         } else if (bluetoothMenu_) {
+          const uint8_t count = bluetoothMenuCount_;
+          const uint8_t total = count + 3;
           if (i != 1) {
-            bluetoothOption_ = (bluetoothOption_ + (i == 0 ? 2 : 1)) % 3;
-          } else if (bluetoothOption_ == 0) {
-            if (!bluetoothEnabled_ && isPlaying()) stopPlayback("STOPPED");
+            bluetoothOption_ =
+                (bluetoothOption_ + total + (i == 0 ? -1 : 1)) % total;
+          } else if (bluetoothOption_ < count) {
+            if (bluetoothOutput_.selectDevice(bluetoothOption_)) {
+              if (isPlaying()) stopPlayback("STOPPED");
+              bluetoothEnabled_ = true;
+            }
+          } else if (bluetoothOption_ == count) {
+            if (isPlaying()) stopPlayback("STOPPED");
             bluetoothEnabled_ = true;
-            if (!bluetoothOutput_.isConnected())
-              bluetoothOutput_.startPairing();
-          } else if (bluetoothOption_ == 1) {
+            bluetoothOutput_.startPairing();
+            bluetoothOption_ = bluetoothMenuCount_ = 0;
+          } else if (bluetoothOption_ == count + 1) {
             if (bluetoothEnabled_) stopPlayback("STOPPED");
             bluetoothOutput_.disconnect();
             bluetoothEnabled_ = false;
@@ -718,6 +758,7 @@ void Esp32MusicPlayer::run() {
             bluetoothEnabled_ = true;
             bluetoothMenu_ = true;
             bluetoothOption_ = 0;
+            bluetoothMenuCount_ = bluetoothOutput_.deviceCount();
             options_ = false;
             if (!bluetoothOutput_.isConnected())
               bluetoothOutput_.begin();
